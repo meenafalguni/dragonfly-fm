@@ -54,7 +54,7 @@ ABSL_FLAG(string, tiered_prefix, "",
 
 ABSL_FLAG(bool, enable_heartbeat_eviction, true,
           "Enable eviction during heartbeat when memory is under pressure.");
-ABSL_FLAG(bool, enable_heartbeat_rss_eviction, true,
+ABSL_FLAG(bool, enable_heartbeat_rss_eviction, false,
           "Enable eviction during heartbeat when rss memory is under pressure. Evicition based "
           "on used_memory will still be enabled.");
 ABSL_FLAG(double, eviction_memory_budget_threshold, 0.1,
@@ -217,10 +217,10 @@ bool EngineShard::DefragTaskState::CheckRequired() {
     page_utilization_threshold = GetFlag(FLAGS_mem_defrag_page_utilization_threshold);
   }
 
-  uint64_t start = absl::GetCurrentTimeNanos();
+  // uint64_t start = absl::GetCurrentTimeNanos();
   int res = zmalloc_get_allocator_fragmentation_step(page_utilization_threshold, &finfo);
-  uint64_t duration = absl::GetCurrentTimeNanos() - start;
-  VLOG(1) << "Reading memory usage took " << duration << " ns on bin " << finfo.bin - 1;
+  // uint64_t duration = absl::GetCurrentTimeNanos() - start;
+  // VLOG(1) << "Reading memory usage took " << duration << " ns on bin " << finfo.bin - 1;
 
   if (res == 0) {
     // finished checking.
@@ -680,9 +680,9 @@ void EngineShard::RetireExpiredAndEvict() {
       stats_.total_heartbeat_expired_keys += stats.deleted;
       stats_.total_heartbeat_expired_bytes += stats.deleted_bytes;
       ++stats_.total_heartbeat_expired_calls;
-      VLOG(2) << "Heartbeat expired " << stats.deleted << " keys with total bytes "
-              << stats.deleted_bytes << " with total expire flow calls "
-              << stats_.total_heartbeat_expired_calls;
+      // VLOG(2) << "Heartbeat expired " << stats.deleted << " keys with total bytes "
+      //         << stats.deleted_bytes << " with total expire flow calls "
+      //         << stats_.total_heartbeat_expired_calls;
     }
 
     if (eviction_goal) {
@@ -690,10 +690,10 @@ void EngineShard::RetireExpiredAndEvict() {
       auto [evicted_items, evicted_bytes] =
           db_slice.FreeMemWithEvictionStepAtomic(i, starting_segment_id, eviction_goal);
 
-      VLOG(2) << "Heartbeat eviction: Expected to evict " << eviction_goal
-              << " bytes. Actually evicted " << evicted_items << " items, " << evicted_bytes
-              << " bytes. Max eviction per heartbeat: "
-              << GetFlag(FLAGS_max_eviction_per_heartbeat);
+      // VLOG(2) << "Heartbeat eviction: Expected to evict " << eviction_goal
+      //         << " bytes. Actually evicted " << evicted_items << " items, " << evicted_bytes
+      //         << " bytes. Max eviction per heartbeat: "
+      //         << GetFlag(FLAGS_max_eviction_per_heartbeat);
 
       deleted_bytes += evicted_bytes;
       eviction_goal -= std::min(eviction_goal, evicted_bytes);
@@ -701,8 +701,9 @@ void EngineShard::RetireExpiredAndEvict() {
   }
 
   // Track deleted bytes only if we expect to lower memory
-  if (eviction_state_.track_deleted_bytes)
-    eviction_state_.deleted_bytes_before_rss_update += deleted_bytes;
+  if (eviction_state_.track_deleted_bytes) {
+    eviction_state_.deleted_bytes_at_prev_eviction = deleted_bytes;
+  }
 }
 
 size_t EngineShard::CalculateEvictionBytes() {
@@ -720,46 +721,71 @@ size_t EngineShard::CalculateEvictionBytes() {
   size_t goal_bytes =
       CalculateHowManyBytesToEvictOnShard(limit, global_used_memory, shard_memory_budget_threshold);
 
-  VLOG_IF(2, goal_bytes > 0) << "Used memory goal bytes: " << goal_bytes
-                             << ", used memory: " << global_used_memory
-                             << ", memory limit: " << max_memory_limit;
+  // VLOG_IF(2, goal_bytes > 0) << "Used memory goal bytes: " << goal_bytes
+  //                            << ", used memory: " << global_used_memory
+  //                            << ", memory limit: " << max_memory_limit;
 
   // Check for `enable_heartbeat_rss_eviction` flag since it dynamic. And reset
   // state if flag has changed.
   bool rss_eviction_enabled_flag = GetFlag(FLAGS_enable_heartbeat_rss_eviction);
   if (eviction_state_.rss_eviction_enabled_ != rss_eviction_enabled_flag) {
-    eviction_state_.global_rss_memory_at_prev_eviction =
-        eviction_state_.deleted_bytes_before_rss_update = 0;
+    eviction_state_.global_used_memory_at_prev_eviction =
+        eviction_state_.global_rss_memory_at_prev_eviction =
+            eviction_state_.total_deleted_bytes_during_eviction =
+                eviction_state_.deleted_bytes_at_prev_eviction = 0;
     eviction_state_.rss_eviction_enabled_ = rss_eviction_enabled_flag;
   }
   if (eviction_state_.rss_eviction_enabled_) {
-    // Calculate how much rss memory is used by all shards
+    // Calculate how much memory is used by all shards
     const size_t global_used_rss_memory = rss_mem_current.load(memory_order_relaxed);
+    const size_t rss_memory_threshold_start = limit * (1. - eviction_memory_budget_threshold);
+
     auto& global_rss_memory_at_prev_eviction = eviction_state_.global_rss_memory_at_prev_eviction;
-    auto& deleted_bytes_before_rss_update = eviction_state_.deleted_bytes_before_rss_update;
+    auto& global_used_memory_at_prev_eviction = eviction_state_.global_used_memory_at_prev_eviction;
+    auto& deleted_bytes_at_prev_evicition = eviction_state_.deleted_bytes_at_prev_eviction;
+    auto& total_deleted_bytes_during_evicition =
+        eviction_state_.total_deleted_bytes_during_eviction;
+
+    // Capped total deleted bytes
+    total_deleted_bytes_during_evicition = std::min(
+        (global_used_rss_memory - rss_memory_threshold_start) / shards_count,
+        eviction_state_.total_deleted_bytes_during_eviction + deleted_bytes_at_prev_evicition);
+
+    // Adjust deleted bytes w.r.t used memory.
+    if (global_used_memory >= global_used_memory_at_prev_eviction) {
+      total_deleted_bytes_during_evicition -= deleted_bytes_at_prev_evicition;
+    } else if (global_used_memory < global_used_memory_at_prev_eviction) {
+      auto diff =
+          std::min(deleted_bytes_at_prev_evicition,
+                   (global_used_memory_at_prev_eviction - global_used_memory) / shards_count);
+      total_deleted_bytes_during_evicition -= (deleted_bytes_at_prev_evicition - diff);
+    }
+
+    //
     if (global_used_rss_memory < eviction_state_.global_rss_memory_at_prev_eviction) {
       auto decrease_delete_bytes_before_rss_update =
-          std::min(deleted_bytes_before_rss_update,
+          std::min(total_deleted_bytes_during_evicition,
                    (global_rss_memory_at_prev_eviction - global_used_rss_memory) / shards_count);
-      VLOG(2) << "deleted_bytes_before_rss_update: " << deleted_bytes_before_rss_update
+      VLOG(2) << "deleted_bytes_before_rss_update: " << total_deleted_bytes_during_evicition
               << " decrease_delete_bytes_before_rss_update: "
               << decrease_delete_bytes_before_rss_update;
-      deleted_bytes_before_rss_update -= decrease_delete_bytes_before_rss_update;
+      total_deleted_bytes_during_evicition -= decrease_delete_bytes_before_rss_update;
     }
 
     global_rss_memory_at_prev_eviction = global_used_rss_memory;
+    global_used_memory_at_prev_eviction = global_used_memory;
 
-    LOG_IF(DFATAL, global_used_rss_memory < (deleted_bytes_before_rss_update * shards_count))
+    LOG_IF(DFATAL, global_used_rss_memory < (total_deleted_bytes_during_evicition * shards_count))
         << "RSS evicition underflow "
         << "global_used_rss_memory: " << global_used_rss_memory
-        << " deleted_bytes_before_rss_update: " << deleted_bytes_before_rss_update;
+        << " total_deleted_bytes_on_eviction: " << total_deleted_bytes_during_evicition;
 
     // If we underflow use limit as used_memory
-    size_t used_rss_memory_with_deleted_bytes =
-        std::min(global_used_rss_memory - deleted_bytes_before_rss_update * shards_count, limit);
+    size_t used_rss_memory_with_deleted_bytes = std::min(
+        global_used_rss_memory - total_deleted_bytes_during_evicition * shards_count, limit);
 
     // Try to evict more bytes if we are close to the rss memory limit
-    const size_t rss_goal_bytes = CalculateHowManyBytesToEvictOnShard(
+    size_t rss_goal_bytes = CalculateHowManyBytesToEvictOnShard(
         limit, used_rss_memory_with_deleted_bytes, shard_memory_budget_threshold);
 
     // RSS evictions starts so we should start tracking deleted_bytes
@@ -767,15 +793,19 @@ size_t EngineShard::CalculateEvictionBytes() {
       eviction_state_.track_deleted_bytes = true;
     } else {
       // There is no RSS eviction goal and we have cleared tracked deleted bytes
-      if (!deleted_bytes_before_rss_update) {
+      if (!total_deleted_bytes_during_evicition) {
         eviction_state_.track_deleted_bytes = false;
       }
     }
 
     VLOG_IF(2, rss_goal_bytes > 0)
-        << "Rss memory goal bytes: " << rss_goal_bytes
-        << ", rss used memory: " << global_used_rss_memory << ", rss memory limit: " << limit
-        << ", deleted_bytes_before_rss_update: " << deleted_bytes_before_rss_update;
+        << "shard_id:" << ServerState::tlocal()->thread_index()
+        << ", rss_memory_goal_bytes: " << rss_goal_bytes
+        << ", rss_used_memory: " << global_used_rss_memory
+        << ", used_rss_memory_with_deleted_bytes " << used_rss_memory_with_deleted_bytes
+        << ", global_used_memory " << global_used_memory << ", used_memory_goal_bytes "
+        << goal_bytes << ", shard_memory_budget_threshold " << shard_memory_budget_threshold
+        << ", total_deleted_bytes_on_eviction: " << total_deleted_bytes_during_evicition;
 
     goal_bytes = std::max(goal_bytes, rss_goal_bytes);
   }
